@@ -1,9 +1,10 @@
+
 name: AI Assistant PRO
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 */6 * * *"
+    - cron: "0 */5 * * *"
 
 permissions:
   contents: write
@@ -15,7 +16,7 @@ concurrency:
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 340
 
     steps:
       - name: Checkout repository
@@ -34,7 +35,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run AI Assistant PRO
-        timeout-minutes: 340
+        timeout-minutes: 330
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -57,5 +58,5 @@ jobs:
               echo "Database has no changes."
             fi
           else
-            echo "Database file not found; nothing to save."
+            echo "Database file not found."
           fi
