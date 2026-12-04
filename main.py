@@ -32,9 +32,12 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or "0")
 
 MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+FAST_MODEL = os.getenv("GEMINI_FAST_MODEL", MODEL)
+
 FALLBACK_MODEL = os.getenv(
     "GEMINI_FALLBACK_MODEL", "gemini-3.6-flash"
 )
+
 TTS_MODEL = os.getenv(
     "GEMINI_TTS_MODEL", "gemini-3.1-flash-tts-preview"
 )
@@ -58,10 +61,7 @@ log = logging.getLogger("AI_ASSISTANT_PRO")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-# Барои пешгирӣ аз омехтани паёмҳои як корбар
 user_locks = defaultdict(asyncio.Lock)
-
-# Ҳадди умумии дархостҳои Gemini
 gemini_semaphore = asyncio.Semaphore(5)
 
 SYSTEM_PROMPT = """
@@ -273,14 +273,36 @@ def retry_call(function, *args, attempts=2, **kwargs):
 
 
 # ==========================================
-# GEMINI
+# GEMINI FAST + FULL
 # ==========================================
 
-def generate_with_model(model, contents):
+def generate_with_model(model, contents, fast=False):
+
+    if fast:
+        instruction = """
+        Give a quick, short and useful answer.
+        Use exactly the same language as the user.
+        Maximum 2-4 short sentences.
+        Answer the main question directly.
+        Do not invent facts.
+        """
+        token_limit = 220
+
+    else:
+        instruction = """
+        Give a complete, detailed and helpful answer.
+        Use exactly the same language as the user.
+        Explain important details.
+        Give examples when useful.
+        Do not invent facts.
+        """
+
+        token_limit = 2500
+
     config = types.GenerateContentConfig(
-        system_instruction=SYSTEM_PROMPT,
+        system_instruction=SYSTEM_PROMPT + "\n" + instruction,
         temperature=0.35,
-        max_output_tokens=2500,
+        max_output_tokens=token_limit,
     )
 
     response = retry_call(
@@ -298,33 +320,53 @@ def generate_with_model(model, contents):
     return answer.strip()
 
 
-def gemini_generate(contents):
+def gemini_generate(contents, fast=False):
+
+    selected_model = FAST_MODEL if fast else MODEL
+
     try:
-        return generate_with_model(MODEL, contents)
+        return generate_with_model(
+            selected_model,
+            contents,
+            fast=fast,
+        )
 
     except Exception:
         log.exception("Primary model failed")
 
-        if FALLBACK_MODEL == MODEL:
+        if FALLBACK_MODEL == selected_model:
             raise
 
-        log.warning("Trying fallback model: %s", FALLBACK_MODEL)
+        log.warning(
+            "Trying fallback model: %s",
+            FALLBACK_MODEL,
+        )
 
-        return generate_with_model(FALLBACK_MODEL, contents)
+        return generate_with_model(
+            FALLBACK_MODEL,
+            contents,
+            fast=fast,
+        )
 
 
-async def ask_gemini(contents):
+async def ask_gemini(contents, fast=False):
+
     started = time.monotonic()
 
     async with gemini_semaphore:
         answer = await asyncio.to_thread(
             gemini_generate,
             contents,
+            fast,
         )
 
     elapsed = time.monotonic() - started
 
-    log.info("Gemini response completed in %.2f seconds", elapsed)
+    log.info(
+        "Gemini %s answer completed in %.2f seconds",
+        "FAST" if fast else "FULL",
+        elapsed,
+    )
 
     return answer
 
@@ -388,20 +430,11 @@ def gemini_search(question):
 
 
 async def ask_search(question):
-    started = time.monotonic()
-
     async with gemini_semaphore:
-        answer = await asyncio.to_thread(
+        return await asyncio.to_thread(
             gemini_search,
             question,
         )
-
-    log.info(
-        "Search completed in %.2f seconds",
-        time.monotonic() - started,
-    )
-
-    return answer
 
 
 # ==========================================
@@ -479,9 +512,18 @@ async def send_answer(message, user_id, answer):
 
     except Exception:
         log.exception("TTS failed")
+
         await message.reply_text(
             "🔊 Матн фиристода шуд, аммо овоз ҳоло дастрас нест."
         )
+
+
+async def create_waiting_message(message):
+    return await message.reply_text(
+        "⏳ Лутфан каме сабр кунед...\n\n"
+        "🤖 Саволи шумо коркард шуда истодааст.\n"
+        "📨 Ҷавоб ҳозир фиристода мешавад!"
+    )
 
 
 # ==========================================
@@ -572,7 +614,7 @@ async def search_command(update, context):
         )
         return
 
-    await typing(update)
+    status = await create_waiting_message(update.message)
 
     try:
         answer = await ask_search(question)
@@ -580,12 +622,18 @@ async def search_command(update, context):
         save_message(user.id, "user", "[Search] " + question)
         save_message(user.id, "model", answer)
 
-        await send_answer(update.message, user.id, answer)
+        await status.edit_text("✅ Ҷустуҷӯ анҷом ёфт!")
+
+        await send_answer(
+            update.message,
+            user.id,
+            answer,
+        )
 
     except Exception:
         log.exception("Search failed")
 
-        await update.message.reply_text(
+        await status.edit_text(
             "❌ Ҷустуҷӯ ҳоло дастрас нест. Баъдтар кӯшиш кунед."
         )
 
@@ -682,7 +730,7 @@ async def broadcast_command(update, context):
 
 
 # ==========================================
-# TEXT HANDLER
+# TEXT HANDLER - FAST + FULL + WAITING
 # ==========================================
 
 async def text_handler(update, context):
@@ -696,32 +744,97 @@ async def text_handler(update, context):
     register_user(user)
 
     async with user_locks[user.id]:
-        await typing(update)
+
+        status = await create_waiting_message(message)
 
         current = types.Content(
             role="user",
-            parts=[types.Part.from_text(text=question)],
+            parts=[
+                types.Part.from_text(text=question)
+            ],
         )
 
         try:
             history = load_history(user.id)
+            contents = history + [current]
 
-            answer = await ask_gemini(
-                history + [current]
+            # 1. FAST ANSWER
+
+            quick_answer = None
+
+            try:
+                quick_answer = await ask_gemini(
+                    contents,
+                    fast=True,
+                )
+
+                await status.edit_text(
+                    "⚡ Ҷавоби зуд омода шуд!\n\n"
+                    "📚 Ҷавоби пурра тайёр шуда истодааст..."
+                )
+
+                await send_long_text(
+                    message,
+                    "⚡ ҶАВОБИ ЗУД:\n\n" + quick_answer,
+                )
+
+            except Exception:
+                log.exception("Fast answer failed")
+
+                await status.edit_text(
+                    "⏳ Ҷавоби пурра тайёр шуда истодааст..."
+                )
+
+            # 2. FULL ANSWER
+
+            await typing(update)
+
+            full_answer = await ask_gemini(
+                contents,
+                fast=False,
             )
 
-            save_message(user.id, "user", question)
-            save_message(user.id, "model", answer)
+            # Save conversation
 
-            await send_answer(message, user.id, answer)
+            save_message(
+                user.id,
+                "user",
+                question,
+            )
+
+            save_message(
+                user.id,
+                "model",
+                full_answer,
+            )
+
+            # Update waiting message
+
+            await status.edit_text(
+                "✅ Ҷавоб омода шуд!\n\n"
+                "📨 Ҷавоби пурра фиристода мешавад."
+            )
+
+            # Send complete answer
+
+            await send_answer(
+                message,
+                user.id,
+                full_answer,
+            )
 
         except Exception:
             log.exception("Text request failed")
 
-            await message.reply_text(
-                "❌ Сервери AI ҳоло ҷавоб дода натавонист. "
-                "Каме дертар кӯшиш кунед."
-            )
+            try:
+                await status.edit_text(
+                    "❌ Сервери AI ҳоло ҷавоб дода натавонист.\n"
+                    "Каме дертар кӯшиш кунед."
+                )
+            except Exception:
+                await message.reply_text(
+                    "❌ Сервери AI ҳоло ҷавоб дода натавонист."
+                )
 
 
 # ==========================================
@@ -735,6 +848,8 @@ async def photo_handler(update, context):
     register_user(user)
 
     async with user_locks[user.id]:
+        status = await create_waiting_message(message)
+
         try:
             photo = message.photo[-1]
 
@@ -751,8 +866,8 @@ async def photo_handler(update, context):
             image_bytes = buffer.getvalue()
 
             if len(image_bytes) > MAX_MEDIA_SIZE:
-                await message.reply_text(
-                    "Сурат хеле калон аст."
+                await status.edit_text(
+                    "❌ Сурат хеле калон аст."
                 )
                 return
 
@@ -771,12 +886,11 @@ async def photo_handler(update, context):
                 ],
             )
 
-            await typing(update)
-
             history = load_history(user.id)
 
             answer = await ask_gemini(
-                history + [current]
+                history + [current],
+                fast=False,
             )
 
             save_message(
@@ -787,6 +901,10 @@ async def photo_handler(update, context):
 
             save_message(user.id, "model", answer)
 
+            await status.edit_text(
+                "✅ Таҳлили сурат анҷом ёфт!"
+            )
+
             await send_answer(
                 message,
                 user.id,
@@ -796,7 +914,7 @@ async def photo_handler(update, context):
         except Exception:
             log.exception("Photo processing failed")
 
-            await message.reply_text(
+            await status.edit_text(
                 "❌ Суратро таҳлил карда натавонистам."
             )
 
@@ -812,6 +930,8 @@ async def audio_handler(update, context):
     register_user(user)
 
     async with user_locks[user.id]:
+        status = await create_waiting_message(message)
+
         try:
             media = message.voice or message.audio
 
@@ -831,8 +951,8 @@ async def audio_handler(update, context):
             audio_bytes = buffer.getvalue()
 
             if len(audio_bytes) > MAX_MEDIA_SIZE:
-                await message.reply_text(
-                    "Файли овозӣ хеле калон аст."
+                await status.edit_text(
+                    "❌ Файли овозӣ хеле калон аст."
                 )
                 return
 
@@ -858,12 +978,11 @@ async def audio_handler(update, context):
                 ],
             )
 
-            await typing(update)
-
             history = load_history(user.id)
 
             answer = await ask_gemini(
-                history + [current]
+                history + [current],
+                fast=False,
             )
 
             save_message(
@@ -874,6 +993,10 @@ async def audio_handler(update, context):
 
             save_message(user.id, "model", answer)
 
+            await status.edit_text(
+                "✅ Овоз коркард шуд!"
+            )
+
             await send_answer(
                 message,
                 user.id,
@@ -883,7 +1006,7 @@ async def audio_handler(update, context):
         except Exception:
             log.exception("Audio processing failed")
 
-            await message.reply_text(
+            await status.edit_text(
                 "❌ Овозро коркард карда натавонистам."
             )
 
@@ -954,9 +1077,12 @@ def main():
     log.info("================================")
     log.info("AI ASSISTANT PRO STARTED")
     log.info("Primary: %s", MODEL)
+    log.info("Fast model: %s", FAST_MODEL)
     log.info("Fallback: %s", FALLBACK_MODEL)
     log.info("Concurrent updates: 8")
     log.info("History: %s", MAX_HISTORY)
+    log.info("Fast + Full Answer: ENABLED")
+    log.info("Waiting message: ENABLED")
     log.info("Polling active")
     log.info("================================")
 
