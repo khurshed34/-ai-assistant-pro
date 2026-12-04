@@ -8,6 +8,8 @@ import logging
 import asyncio
 import mimetypes
 
+from collections import defaultdict
+
 from telegram import Update
 from telegram.constants import ChatAction
 from telegram.ext import (
@@ -38,7 +40,7 @@ TTS_MODEL = os.getenv(
 )
 
 DB_NAME = "ai_bot.sqlite3"
-MAX_HISTORY = 12
+MAX_HISTORY = 6
 MAX_MEDIA_SIZE = 15 * 1024 * 1024
 
 if not BOT_TOKEN:
@@ -55,6 +57,12 @@ logging.basicConfig(
 log = logging.getLogger("AI_ASSISTANT_PRO")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
+
+# Барои пешгирӣ аз омехтани паёмҳои як корбар
+user_locks = defaultdict(asyncio.Lock)
+
+# Ҳадди умумии дархостҳои Gemini
+gemini_semaphore = asyncio.Semaphore(5)
 
 SYSTEM_PROMPT = """
 You are AI Assistant PRO, an intelligent multilingual assistant.
@@ -93,8 +101,6 @@ def db_connect():
 
 def init_db():
     with db_connect() as db:
-        db.execute("PRAGMA journal_mode=WAL")
-
         db.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
@@ -115,10 +121,18 @@ def init_db():
             )
         """)
 
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_messages_user
+            ON messages(user_id, id)
+        """)
+
         db.commit()
 
 
 def register_user(user):
+    if not user:
+        return
+
     with db_connect() as db:
         db.execute("""
             INSERT INTO users (user_id, username, first_name)
@@ -136,17 +150,23 @@ def register_user(user):
 def save_message(user_id, role, content):
     with db_connect() as db:
         db.execute(
-            "INSERT INTO messages (user_id, role, content) VALUES (?, ?, ?)",
+            """
+            INSERT INTO messages (user_id, role, content)
+            VALUES (?, ?, ?)
+            """,
             (user_id, role, str(content)[:12000]),
         )
+        db.commit()
 
 
 def load_history(user_id):
     with db_connect() as db:
         rows = db.execute("""
-            SELECT role, content FROM messages
+            SELECT role, content
+            FROM messages
             WHERE user_id=?
-            ORDER BY id DESC LIMIT ?
+            ORDER BY id DESC
+            LIMIT ?
         """, (user_id, MAX_HISTORY)).fetchall()
 
     rows.reverse()
@@ -166,6 +186,7 @@ def clear_history(user_id):
             "DELETE FROM messages WHERE user_id=?",
             (user_id,),
         )
+        db.commit()
 
 
 def set_voice_mode(user_id, enabled):
@@ -174,6 +195,7 @@ def set_voice_mode(user_id, enabled):
             "UPDATE users SET voice_enabled=? WHERE user_id=?",
             (int(enabled), user_id),
         )
+        db.commit()
 
 
 def voice_mode_enabled(user_id):
@@ -220,7 +242,7 @@ def is_temporary_error(error):
     )
 
 
-def retry_call(function, *args, attempts=4, **kwargs):
+def retry_call(function, *args, attempts=2, **kwargs):
     last_error = None
 
     for attempt in range(1, attempts + 1):
@@ -236,12 +258,13 @@ def retry_call(function, *args, attempts=4, **kwargs):
             if attempt == attempts:
                 break
 
-            delay = min(3 * (2 ** (attempt - 1)), 30)
-            delay += random.uniform(0, 2)
+            delay = 2 + random.uniform(0, 2)
 
             log.warning(
-                "Temporary error. Attempt %s/%s. Retry in %.1f sec",
-                attempt, attempts, delay,
+                "Temporary API error. Attempt %s/%s. Retry in %.1f sec",
+                attempt,
+                attempts,
+                delay,
             )
 
             time.sleep(delay)
@@ -257,7 +280,7 @@ def generate_with_model(model, contents):
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_PROMPT,
         temperature=0.35,
-        max_output_tokens=3500,
+        max_output_tokens=2500,
     )
 
     response = retry_call(
@@ -285,13 +308,25 @@ def gemini_generate(contents):
         if FALLBACK_MODEL == MODEL:
             raise
 
+        log.warning("Trying fallback model: %s", FALLBACK_MODEL)
+
         return generate_with_model(FALLBACK_MODEL, contents)
 
 
 async def ask_gemini(contents):
-    return await asyncio.to_thread(
-        gemini_generate, contents
-    )
+    started = time.monotonic()
+
+    async with gemini_semaphore:
+        answer = await asyncio.to_thread(
+            gemini_generate,
+            contents,
+        )
+
+    elapsed = time.monotonic() - started
+
+    log.info("Gemini response completed in %.2f seconds", elapsed)
+
+    return answer
 
 
 # ==========================================
@@ -299,6 +334,7 @@ async def ask_gemini(contents):
 # ==========================================
 
 def gemini_search(question):
+
     def request(model):
         return client.interactions.create(
             model=model,
@@ -352,9 +388,20 @@ def gemini_search(question):
 
 
 async def ask_search(question):
-    return await asyncio.to_thread(
-        gemini_search, question
+    started = time.monotonic()
+
+    async with gemini_semaphore:
+        answer = await asyncio.to_thread(
+            gemini_search,
+            question,
+        )
+
+    log.info(
+        "Search completed in %.2f seconds",
+        time.monotonic() - started,
     )
+
+    return answer
 
 
 # ==========================================
@@ -414,8 +461,11 @@ async def send_answer(message, user_id, answer):
         return
 
     try:
+        await message.reply_text("🔊 Овоз тайёр мешавад...")
+
         audio_bytes = await asyncio.to_thread(
-            synthesize_speech, answer
+            synthesize_speech,
+            answer,
         )
 
         audio_file = io.BytesIO(audio_bytes)
@@ -480,6 +530,7 @@ async def my_id(update, context):
 
 async def reset_command(update, context):
     clear_history(update.effective_user.id)
+
     await update.message.reply_text(
         "🧹 Хотираи суҳбат тоза шуд."
     )
@@ -487,6 +538,7 @@ async def reset_command(update, context):
 
 async def voice_command(update, context):
     register_user(update.effective_user)
+
     set_voice_mode(update.effective_user.id, True)
 
     await update.message.reply_text(
@@ -496,6 +548,7 @@ async def voice_command(update, context):
 
 async def text_command(update, context):
     register_user(update.effective_user)
+
     set_voice_mode(update.effective_user.id, False)
 
     await update.message.reply_text(
@@ -531,6 +584,7 @@ async def search_command(update, context):
 
     except Exception:
         log.exception("Search failed")
+
         await update.message.reply_text(
             "❌ Ҷустуҷӯ ҳоло дастрас нест. Баъдтар кӯшиш кунед."
         )
@@ -640,29 +694,34 @@ async def text_handler(update, context):
         return
 
     register_user(user)
-    await typing(update)
 
-    current = types.Content(
-        role="user",
-        parts=[types.Part.from_text(text=question)],
-    )
+    async with user_locks[user.id]:
+        await typing(update)
 
-    try:
-        history = load_history(user.id)
-
-        answer = await ask_gemini(history + [current])
-
-        save_message(user.id, "user", question)
-        save_message(user.id, "model", answer)
-
-        await send_answer(message, user.id, answer)
-
-    except Exception:
-        log.exception("Text request failed")
-        await message.reply_text(
-            "❌ Сервери AI ҳоло ҷавоб дода натавонист. "
-            "Каме дертар кӯшиш кунед."
+        current = types.Content(
+            role="user",
+            parts=[types.Part.from_text(text=question)],
         )
+
+        try:
+            history = load_history(user.id)
+
+            answer = await ask_gemini(
+                history + [current]
+            )
+
+            save_message(user.id, "user", question)
+            save_message(user.id, "model", answer)
+
+            await send_answer(message, user.id, answer)
+
+        except Exception:
+            log.exception("Text request failed")
+
+            await message.reply_text(
+                "❌ Сервери AI ҳоло ҷавоб дода натавонист. "
+                "Каме дертар кӯшиш кунед."
+            )
 
 
 # ==========================================
@@ -675,52 +734,71 @@ async def photo_handler(update, context):
 
     register_user(user)
 
-    try:
-        photo = message.photo[-1]
+    async with user_locks[user.id]:
+        try:
+            photo = message.photo[-1]
 
-        telegram_file = await context.bot.get_file(
-            photo.file_id
-        )
+            telegram_file = await context.bot.get_file(
+                photo.file_id
+            )
 
-        buffer = io.BytesIO()
-        await telegram_file.download_to_memory(out=buffer)
+            buffer = io.BytesIO()
 
-        image_bytes = buffer.getvalue()
+            await telegram_file.download_to_memory(
+                out=buffer
+            )
 
-        if len(image_bytes) > MAX_MEDIA_SIZE:
-            await message.reply_text("Сурат хеле калон аст.")
-            return
+            image_bytes = buffer.getvalue()
 
-        caption = (
-            message.caption or "Ин суратро таҳлил кун."
-        ).strip()
+            if len(image_bytes) > MAX_MEDIA_SIZE:
+                await message.reply_text(
+                    "Сурат хеле калон аст."
+                )
+                return
 
-        current = types.Content(
-            role="user",
-            parts=[
-                types.Part.from_text(text=caption),
-                types.Part.from_bytes(
-                    data=image_bytes,
-                    mime_type="image/jpeg",
-                ),
-            ],
-        )
+            caption = (
+                message.caption or "Ин суратро таҳлил кун."
+            ).strip()
 
-        await typing(update)
+            current = types.Content(
+                role="user",
+                parts=[
+                    types.Part.from_text(text=caption),
+                    types.Part.from_bytes(
+                        data=image_bytes,
+                        mime_type="image/jpeg",
+                    ),
+                ],
+            )
 
-        history = load_history(user.id)
-        answer = await ask_gemini(history + [current])
+            await typing(update)
 
-        save_message(user.id, "user", "[Сурат] " + caption)
-        save_message(user.id, "model", answer)
+            history = load_history(user.id)
 
-        await send_answer(message, user.id, answer)
+            answer = await ask_gemini(
+                history + [current]
+            )
 
-    except Exception:
-        log.exception("Photo processing failed")
-        await message.reply_text(
-            "❌ Суратро таҳлил карда натавонистам."
-        )
+            save_message(
+                user.id,
+                "user",
+                "[Сурат] " + caption,
+            )
+
+            save_message(user.id, "model", answer)
+
+            await send_answer(
+                message,
+                user.id,
+                answer,
+            )
+
+        except Exception:
+            log.exception("Photo processing failed")
+
+            await message.reply_text(
+                "❌ Суратро таҳлил карда натавонистам."
+            )
 
 
 # ==========================================
@@ -733,64 +811,81 @@ async def audio_handler(update, context):
 
     register_user(user)
 
-    try:
-        media = message.voice or message.audio
+    async with user_locks[user.id]:
+        try:
+            media = message.voice or message.audio
 
-        if not media:
-            return
+            if not media:
+                return
 
-        telegram_file = await context.bot.get_file(
-            media.file_id
-        )
-
-        buffer = io.BytesIO()
-        await telegram_file.download_to_memory(out=buffer)
-
-        audio_bytes = buffer.getvalue()
-
-        if len(audio_bytes) > MAX_MEDIA_SIZE:
-            await message.reply_text(
-                "Файли овозӣ хеле калон аст."
+            telegram_file = await context.bot.get_file(
+                media.file_id
             )
-            return
 
-        mime_type = (
-            mimetypes.guess_type(
-                telegram_file.file_path or ""
-            )[0] or "audio/ogg"
-        )
+            buffer = io.BytesIO()
 
-        prompt = (
-            "Listen to this audio. Transcribe and understand "
-            "the speaker. Respond helpfully in the same language."
-        )
+            await telegram_file.download_to_memory(
+                out=buffer
+            )
 
-        current = types.Content(
-            role="user",
-            parts=[
-                types.Part.from_text(text=prompt),
-                types.Part.from_bytes(
-                    data=audio_bytes,
-                    mime_type=mime_type,
-                ),
-            ],
-        )
+            audio_bytes = buffer.getvalue()
 
-        await typing(update)
+            if len(audio_bytes) > MAX_MEDIA_SIZE:
+                await message.reply_text(
+                    "Файли овозӣ хеле калон аст."
+                )
+                return
 
-        history = load_history(user.id)
-        answer = await ask_gemini(history + [current])
+            mime_type = (
+                mimetypes.guess_type(
+                    telegram_file.file_path or ""
+                )[0] or "audio/ogg"
+            )
 
-        save_message(user.id, "user", "[Паёми овозӣ]")
-        save_message(user.id, "model", answer)
+            prompt = (
+                "Listen to this audio. Transcribe and understand "
+                "the speaker. Respond helpfully in the same language."
+            )
 
-        await send_answer(message, user.id, answer)
+            current = types.Content(
+                role="user",
+                parts=[
+                    types.Part.from_text(text=prompt),
+                    types.Part.from_bytes(
+                        data=audio_bytes,
+                        mime_type=mime_type,
+                    ),
+                ],
+            )
 
-    except Exception:
-        log.exception("Audio processing failed")
-        await message.reply_text(
-            "❌ Овозро коркард карда натавонистам."
-        )
+            await typing(update)
+
+            history = load_history(user.id)
+
+            answer = await ask_gemini(
+                history + [current]
+            )
+
+            save_message(
+                user.id,
+                "user",
+                "[Паёми овозӣ]",
+            )
+
+            save_message(user.id, "model", answer)
+
+            await send_answer(
+                message,
+                user.id,
+                answer,
+            )
+
+        except Exception:
+            log.exception("Audio processing failed")
+
+            await message.reply_text(
+                "❌ Овозро коркард карда натавонистам."
+            )
 
 
 # ==========================================
@@ -815,8 +910,9 @@ def main():
     app = (
         Application.builder()
         .token(BOT_TOKEN)
+        .concurrent_updates(8)
         .connect_timeout(30)
-        .read_timeout(40)
+        .read_timeout(60)
         .write_timeout(40)
         .pool_timeout(30)
         .build()
@@ -859,11 +955,13 @@ def main():
     log.info("AI ASSISTANT PRO STARTED")
     log.info("Primary: %s", MODEL)
     log.info("Fallback: %s", FALLBACK_MODEL)
+    log.info("Concurrent updates: 8")
+    log.info("History: %s", MAX_HISTORY)
     log.info("Polling active")
     log.info("================================")
 
     app.run_polling(
-        poll_interval=2,
+        poll_interval=0.5,
         timeout=30,
         drop_pending_updates=False,
         bootstrap_retries=-1,
